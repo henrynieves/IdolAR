@@ -1,0 +1,281 @@
+diff --git a/build/config.zig b/build/config.zig
+index 2851da5..8f1f401 100644
+--- a/build/config.zig
++++ b/build/config.zig
+@@ -18,7 +18,8 @@ pub const Host = struct {
+         // Unset: Homebrew's prefix, its version read from `brew`. Set: a directory holding a copy of the formula's
+         // include/ and lib/, its version read from the copy's lib/pkgconfig.
+         const webp_prefix = b.option([]const u8, "webp-prefix", "Directory holding a copy of webp's include/ and lib/ (unset: Homebrew)");
+-        if (target.result.os.tag == .macos) {
++        const idolar_ios_only = b.option(bool, "idolar-ios-only", "IdolAR: skip the macOS dependency checks (only the iOS lib is built)") orelse false;
++        if (target.result.os.tag == .macos and !idolar_ios_only) {
+             if (webp_prefix) |dir| verifyCopiedDeps(b, dir) else verifyBrewDeps(b);
+             verifyMlxStage(b);
+         }
+diff --git a/build/ios.zig b/build/ios.zig
+index a474beb..8ec7d61 100644
+--- a/build/ios.zig
++++ b/build/ios.zig
+@@ -58,6 +58,9 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
+             .{ .name = "build_options", .module = ios_options.createModule() },
+             .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
+             .{ .name = "agent_skills", .module = embedded.agent_skills },
++            // IdolAR: wire the two modules the iOS root was missing (docs/known-issues.md).
++            .{ .name = "mlx_stamp", .module = b.createModule(.{ .root_source_file = b.addWriteFiles().add("mlx_stamp.zig", "pub const bytes = \"\";\n") }) },
++            .{ .name = "ds4_metal_sources", .module = b.createModule(.{ .root_source_file = b.path("lib/ds4_metal_sources.zig") }) },
+         },
+     });
+ 
+diff --git a/src/ios_lib.zig b/src/ios_lib.zig
+index c37dd81..aba4e49 100644
+--- a/src/ios_lib.zig
++++ b/src/ios_lib.zig
+@@ -130,7 +130,7 @@ fn run(models_dir: []const u8, host: []const u8, port: u16, ctx_size: u32, max_r
+     // 384 MB keeps step-to-step buffer reuse (the perf win) while returning
+     // everything else to the OS as it frees.
+     var old_cache_limit: usize = 0;
+-    _ = mlx.mlx_set_cache_limit(&old_cache_limit, 384 * 1024 * 1024);
++    _ = mlx.mlx_set_cache_limit(&old_cache_limit, 96 * 1024 * 1024); // IdolAR: 384 -> 96 MB (Idol peaks near the per-app limit)
+     log.info("[ios] mlx cache limit: 384 MB (was {d} MB)\n", .{old_cache_limit / (1024 * 1024)});
+     mlx_state.applyMlxInt8Pin();
+ 
+diff --git a/src/plugins/idol/idol.zig b/src/plugins/idol/idol.zig
+index f2555b2..2b99db9 100644
+--- a/src/plugins/idol/idol.zig
++++ b/src/plugins/idol/idol.zig
+@@ -107,6 +107,12 @@ pub const Engine = struct {
+     vae: flux.VaeEncoder,
+     /// The background remover, when the pack ships it: without one, an image with no alpha is all subject.
+     matte: ?birefnet.Net,
++    /// IdolAR (iOS): DINOv3 and the VAE are only needed to read the image. Under iOS's per-app memory limit they
++    /// are released once the image is conditioned and reopened from the pack on the next request.
++    dir: []u8,
++    core_loaded: bool,
++    dino_loaded: bool,
++    vae_loaded: bool,
+ 
+     pub fn loadOn(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, s: S) !*Engine {
+         const cfg_path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{dir});
+@@ -127,8 +133,63 @@ pub const Engine = struct {
+         self.size = raw.image_size;
+         self.rep = .{ .lr_xyz = rc.lr._xyz, .lr_dc = rc.lr._features_dc, .lr_scaling = rc.lr._scaling, .lr_rotation = rc.lr._rotation, .lr_opacity = rc.lr._opacity, .perturbe_size = rc.perturbe_size, .kernel = rc.@"3d_filter_kernel_size", .scaling_bias = rc.scaling_bias, .opacity_bias = rc.opacity_bias };
+ 
++        self.dir = try gpa.dupe(u8, dir);
++        errdefer gpa.free(self.dir);
++        self.core_loaded = false;
++        try self.loadCore();
++        errdefer self.releaseCore();
++
++        const dino_dir = try std.fmt.allocPrint(gpa, "{s}/dinov3", .{dir});
++        defer gpa.free(dino_dir);
++        self.dino = try dino.Encoder.open(io, gpa, dino_dir, .bfloat16);
++        errdefer self.dino.deinit();
++        self.dino.affine_final = true;
++        self.vae = try flux.loadVaeEncoder(io, gpa, s, dir);
++        errdefer self.vae.deinit();
++        self.dino_loaded = true;
++        self.vae_loaded = true;
++        self.matte = null;
++        if (packHas(io, dir, "birefnet.safetensors")) {
++            self.matte = try birefnet.Net.load(gpa, s, try model_mod.loadWeightsFile(gpa, dir, "birefnet.safetensors"));
++        }
++        return self;
++    }
++
++    pub fn deinit(self: *Engine) void {
++        if (self.matte) |*m| m.deinit();
++        if (self.vae_loaded) self.vae.deinit();
++        if (self.dino_loaded) self.dino.deinit();
++        self.gpa.free(self.dir);
++        self.releaseCore();
++        self.gpa.destroy(self);
++    }
++
++    pub const Cond = struct {
++        f1: A,
++        f2: A,
++
++        pub fn deinit(self: Cond) void {
++            _ = mlx.mlx_array_free(self.f1);
++            _ = mlx.mlx_array_free(self.f2);
++        }
++    };
++
++    /// IdolAR: the denoiser and both decoders (loaded at open; on iOS released while the image is read and
++    /// reopened before sampling, so the VAE's full-resolution pass fits under the per-app memory limit).
++    fn loadCore(self: *Engine) !void {
++        if (self.core_loaded) return;
++        const io = std.Io.Threaded.global_single_threaded.io();
++        const gpa = self.gpa;
++        const s = self.s;
++        const cfg_path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{self.dir});
++        defer gpa.free(cfg_path);
++        const bytes = try readFile(io, gpa, cfg_path);
++        defer gpa.free(bytes);
++        var parsed = try std.json.parseFromSlice(Raw, gpa, bytes, .{ .ignore_unknown_fields = true });
++        defer parsed.deinit();
++        const raw = parsed.value;
+         const act: mlx.mlx_dtype = .float16;
+-        self.w_den = try model_mod.loadWeightsFile(gpa, dir, "denoiser.safetensors");
++        self.w_den = try model_mod.loadWeightsFile(gpa, self.dir, "denoiser.safetensors");
+         errdefer self.w_den.deinit();
+         try L.castLinears(gpa, &self.w_den, &.{ "blocks.", "noise_refiner.", "context_refiner." }, act);
+         try scope_mod.evalAll(&self.w_den);
+@@ -140,7 +201,7 @@ pub const Engine = struct {
+         self.denoiser = try den.Denoiser.load(gpa, &self.w_den, raw.denoiser.args, act);
+         errdefer self.denoiser.deinit();
+ 
+-        self.w_oct = try model_mod.loadWeightsFile(gpa, dir, "decoder.safetensors");
++        self.w_oct = try model_mod.loadWeightsFile(gpa, self.dir, "decoder.safetensors");
+         errdefer self.w_oct.deinit();
+         try L.castLinears(gpa, &self.w_oct, &.{"blocks."}, act);
+         try L.transposeLinears(gpa, &self.w_oct, &.{"blocks."});
+@@ -148,50 +209,63 @@ pub const Engine = struct {
+         self.octree = try dec.Octree.load(gpa, &self.w_oct, act, raw.decoder.args);
+         errdefer self.octree.deinit();
+ 
+-        self.w_gs = try model_mod.loadWeightsFile(gpa, dir, "decoder_gs.safetensors");
++        self.w_gs = try model_mod.loadWeightsFile(gpa, self.dir, "decoder_gs.safetensors");
+         errdefer self.w_gs.deinit();
+         try L.castLinears(gpa, &self.w_gs, &.{"blocks."}, act);
+         try L.transposeLinears(gpa, &self.w_gs, &.{"blocks."});
+         try scope_mod.evalAll(&self.w_gs);
+         self.gaussians = try dec.GaussianDecoder.load(gpa, &self.w_gs, act, .{ .model_channels = raw.decoder_gs.args.model_channels, .cond_channels = raw.decoder_gs.args.cond_channels, .num_blocks = raw.decoder_gs.args.num_blocks });
+         errdefer self.gaussians.deinit();
+-
+-        const dino_dir = try std.fmt.allocPrint(gpa, "{s}/dinov3", .{dir});
+-        defer gpa.free(dino_dir);
+-        self.dino = try dino.Encoder.open(io, gpa, dino_dir, .bfloat16);
+-        errdefer self.dino.deinit();
+-        self.dino.affine_final = true;
+-        self.vae = try flux.loadVaeEncoder(io, gpa, s, dir);
+-        errdefer self.vae.deinit();
+-        self.matte = null;
+-        if (packHas(io, dir, "birefnet.safetensors")) {
+-            self.matte = try birefnet.Net.load(gpa, s, try model_mod.loadWeightsFile(gpa, dir, "birefnet.safetensors"));
+-        }
+-        return self;
++        self.core_loaded = true;
+     }
+ 
+-    pub fn deinit(self: *Engine) void {
+-        if (self.matte) |*m| m.deinit();
+-        self.vae.deinit();
+-        self.dino.deinit();
++    fn releaseCore(self: *Engine) void {
++        if (!self.core_loaded) return;
+         self.gaussians.deinit();
+         self.octree.deinit();
+         self.denoiser.deinit();
+         self.w_gs.deinit();
+         self.w_oct.deinit();
+         self.w_den.deinit();
+-        self.gpa.destroy(self);
++        self.core_loaded = false;
++        _ = mlx.mlx_clear_cache();
++        log.info("[idol] released the denoiser + decoders while the image is read\n", .{});
+     }
+ 
+-    pub const Cond = struct {
+-        f1: A,
+-        f2: A,
++    /// IdolAR (iOS): free DINOv3 once its tokens are out, so the VAE's full-resolution activations fit.
++    fn releaseDino(self: *Engine) void {
++        if (!self.dino_loaded) return;
++        self.dino.deinit();
++        self.dino_loaded = false;
++        _ = mlx.mlx_clear_cache();
++        log.info("[idol] released DINOv3 until the next image\n", .{});
++    }
+ 
+-        pub fn deinit(self: Cond) void {
+-            _ = mlx.mlx_array_free(self.f1);
+-            _ = mlx.mlx_array_free(self.f2);
++    /// IdolAR (iOS): free the VAE once the image is conditioned, before the denoiser runs.
++    fn releaseVae(self: *Engine) void {
++        if (!self.vae_loaded) return;
++        self.vae.deinit();
++        self.vae_loaded = false;
++        _ = mlx.mlx_clear_cache();
++        log.info("[idol] released the VAE until the next image\n", .{});
++    }
++
++    /// IdolAR: reopen DINOv3 / the VAE from the pack when an earlier request released them.
++    pub fn ensureEncoders(self: *Engine) !void {
++        // The load-time Io may be gone by the next request: read the pack with the process-wide one.
++        const io = std.Io.Threaded.global_single_threaded.io();
++        if (!self.dino_loaded) {
++            const dino_dir = try std.fmt.allocPrint(self.gpa, "{s}/dinov3", .{self.dir});
++            defer self.gpa.free(dino_dir);
++            self.dino = try dino.Encoder.open(io, self.gpa, dino_dir, .bfloat16);
++            self.dino.affine_final = true;
++            self.dino_loaded = true;
+         }
+-    };
++        if (!self.vae_loaded) {
++            self.vae = try flux.loadVaeEncoder(io, self.gpa, self.s, self.dir);
++            self.vae_loaded = true;
++        }
++    }
+ 
+     /// DINOv3 and FLUX.2 VAE tokens of the square RGB8 image (1024 as released): `[1, 4101, 1280]` and
+     /// `[1, 4101, 128]` f32, the CLS and register rows first (zeros, for the VAE's). `noise_seed` samples the VAE's
+@@ -206,6 +280,8 @@ pub const Engine = struct {
+         const nhwc = try sc.fromF32(px, &.{ 1, @intCast(n), @intCast(n), 3 });
+         const f1 = try self.dino.forward(&sc, nhwc);
+         try mlx.check(mlx.mlx_array_eval(f1));
++        const registers = self.dino.cfg.registers; // read before DINOv3 may be released
++        if (@import("build_options").ios) self.releaseDino();
+ 
+         // The VAE reads pixels in [0, 1], planar.
+         const planar = try self.gpa.alloc(f32, n * n * 3);
+@@ -225,9 +301,10 @@ pub const Engine = struct {
+         } else try self.vae.encode(&g, nchw); // [1, 128, 64, 64] bn-normalized
+         const grid: c_int = @intCast(n / 16);
+         const tok = try g.reshape(try g.transpose(lat, &.{ 0, 2, 3, 1 }), &.{ 1, grid * grid, 128 });
+-        const pad = try g.zeros(&.{ 1, @intCast(1 + self.dino.cfg.registers), 128 }, .float32);
++        const pad = try g.zeros(&.{ 1, @intCast(1 + registers), 128 }, .float32);
+         const f2 = try g.concat(&.{ pad, tok }, 1);
+         try mlx.check(mlx.mlx_array_eval(f2));
++        if (@import("build_options").ios) self.releaseVae();
+         return .{ .f1 = sc.out(f1), .f2 = g.escape(f2) };
+     }
+ 
+@@ -247,10 +324,13 @@ pub const Engine = struct {
+         var top = Scope.init(gpa, self.s);
+         defer top.deinit();
+         // Both context branches are refined once: they depend on neither the latent nor the time.
+-        const zero1 = try top.zeros(mlx.getShape(cond.f1), .float32);
+-        const zero2 = try top.zeros(mlx.getShape(cond.f2), .float32);
+         const ctx_c = try self.denoiser.context(&top, cond.f1, cond.f2);
+-        const ctx_u = try self.denoiser.context(&top, zero1, zero2);
++        // IdolAR: the unconditional context only feeds classifier-free guidance; Turbo runs without it.
++        const ctx_u: ?@TypeOf(ctx_c) = if (o.cfg_strength > 0) blk: {
++            const zero1 = try top.zeros(mlx.getShape(cond.f1), .float32);
++            const zero2 = try top.zeros(mlx.getShape(cond.f2), .float32);
++            break :blk try self.denoiser.context(&top, zero1, zero2);
++        } else null;
+ 
+         var key = mlx.mlx_array_new();
+         defer _ = mlx.mlx_array_free(key);
+@@ -278,7 +358,7 @@ pub const Engine = struct {
+             var vl = vc.latent;
+             var vm = vc.camera;
+             if (o.cfg_strength > 0) {
+-                const vu = try self.denoiser.joint(&sc, st, ctx_u);
++                const vu = try self.denoiser.joint(&sc, st, ctx_u.?);
+                 const w = o.cfg_strength;
+                 vl = try sc.sub(try sc.mulS(vc.latent, 1 + w), try sc.mulS(vu.latent, w));
+                 vm = try sc.sub(try sc.mulS(vc.camera, 1 + w), try sc.mulS(vu.camera, w));
+@@ -356,8 +436,11 @@ pub const Engine = struct {
+     pub fn generatePrepared(self: *Engine, rgb: []const u8, o: Opts, prog: ?sse.Progress) !Generated {
+         const gpa = self.gpa;
+         if (prog) |p| p.emit("idol-condition", 0, 1);
++        if (@import("build_options").ios) self.releaseCore();
++        try self.ensureEncoders();
+         const cond = try self.condition(rgb, o.seed +% 0x51ED270B);
+         defer cond.deinit();
++        try self.loadCore();
+         if (prog) |p| p.emit("idol-condition", 1, 1);
+         const s = try self.sample(cond, o, prog);
+         defer gpa.free(s.latent);

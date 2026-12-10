@@ -1,0 +1,16 @@
+# Xcode
+app/build/
+xcuserdata/
+*.xcuserstate
+DerivedData/
+# engine build outputs and logs (built on the Mac by engine/build_engine.command)
+engine/logs/
+*.metallib
+*.a
+# model weights are downloaded by the app at runtime, never committed
+*.safetensors
+models/
+
+# earlier Mac-server prototype
+_old/
+.DS_Store
